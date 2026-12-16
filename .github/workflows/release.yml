@@ -12,22 +12,86 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  PYTHONUTF8: "1"
+
 jobs:
-  windows:
+  engine:
+    name: Engine
     runs-on: windows-latest
-    timeout-minutes: 240
+    timeout-minutes: 180
     env:
-      CARGO_TERM_COLOR: always
-      CARGO_INCREMENTAL: "0"
       # Use the replacement shaders kept in engine/shaders/replace-dxil (no dxc needed).
       DXC: C:\no-dxc\dxc.exe
-      KV_SKIP_UI_CAPTURE: "1"
-      PYTHONUTF8: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
-          lfs: false
+          python-version: "3.12"
+
+      - name: Engine build cache
+        id: built
+        uses: actions/cache@v4
+        with:
+          path: engine-dir
+          key: engine-dir-${{ hashFiles('engine/**', 'vendor/**', 'ci/assemble_engine.py') }}
+
+      - name: Install Rust 1.98.1
+        if: steps.built.outputs.cache-hit != 'true'
+        shell: bash
+        run: rustup toolchain install 1.98.1 --profile minimal --target x86_64-pc-windows-msvc
+
+      - name: Cache cargo
+        if: steps.built.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine -> target
+          cache-on-failure: true
+
+      - name: Build engine (PGO)
+        id: pgo
+        if: steps.built.outputs.cache-hit != 'true'
+        continue-on-error: true
+        shell: bash
+        working-directory: engine
+        env:
+          KELVAROQ_COMMIT: ${{ github.sha }}
+        run: python ../ci/run.py engine PGO build -- bash pgo/build.sh
+
+      - name: Build engine (without PGO, fallback)
+        if: steps.built.outputs.cache-hit != 'true' && steps.pgo.outcome != 'success'
+        shell: bash
+        working-directory: engine
+        env:
+          KELVAROQ_COMMIT: ${{ github.sha }}
+        run: python ../ci/run.py engine build -- cargo +1.98.1 build --locked --release --target x86_64-pc-windows-msvc -p kelvaroq-engine --bin kelvaroq-engine --bin kelvaroq-watch
+
+      - name: Assemble engine folder
+        if: steps.built.outputs.cache-hit != 'true'
+        run: python ci/run.py assemble engine -- python ci/assemble_engine.py engine-dir
+
+      - name: Upload engine folder
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-dir
+          path: engine-dir
+          retention-days: 7
+
+  package:
+    name: Package and release
+    needs: engine
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      KV_SKIP_UI_CAPTURE: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -42,51 +106,34 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Version: $version"
 
-      - name: Install Rust toolchains
+      - name: Install Rust stable
         shell: bash
-        run: |
-          rustup toolchain install 1.98.1 --profile minimal --target x86_64-pc-windows-msvc
-          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+        run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            engine -> target
-            launcher -> target
+          workspaces: launcher -> target/package-build
+          cache-on-failure: true
 
-      - name: Build engine (PGO)
-        id: pgo
-        continue-on-error: true
-        shell: bash
-        working-directory: engine
-        env:
-          KELVAROQ_COMMIT: ${{ github.sha }}
-        run: bash pgo/build.sh
-
-      - name: Build engine (without PGO, fallback)
-        if: steps.pgo.outcome != 'success'
-        shell: bash
-        working-directory: engine
-        env:
-          KELVAROQ_COMMIT: ${{ github.sha }}
-        run: cargo +1.98.1 build --locked --release --target x86_64-pc-windows-msvc -p kelvaroq-engine --bin kelvaroq-engine --bin kelvaroq-watch
-
-      - name: Assemble engine folder
-        run: python ci/assemble_engine.py engine-dir
+      - name: Download engine folder
+        uses: actions/download-artifact@v4
+        with:
+          name: engine-dir
+          path: engine-dir
 
       - name: Package (launcher build + portable zip)
         working-directory: launcher
         env:
           KELVAROQ_ENGINE_SWITCHES_FILE: ${{ github.workspace }}\ci\engine-switches.txt
-        run: python scripts/package_windows.py --engine-dir "${{ github.workspace }}\engine-dir"
+        run: python ..\ci\run.py package -- python scripts/package_windows.py --engine-dir "${{ github.workspace }}\engine-dir"
 
       - name: Release tree
         working-directory: launcher
         shell: bash
         run: |
           v="${{ steps.version.outputs.version }}"
-          python scripts/release_tree.py tree --package "target/dist/Kelvaroq-$v-windows-x64.zip" --out "$GITHUB_WORKSPACE/tree"
+          python ../ci/run.py release tree -- python scripts/release_tree.py tree --package "target/dist/Kelvaroq-$v-windows-x64.zip" --out "$GITHUB_WORKSPACE/tree"
 
       - name: Install Inno Setup
         id: inno
@@ -99,7 +146,7 @@ jobs:
         continue-on-error: true
         working-directory: launcher
         shell: bash
-        run: python installer/build_bundle.py light --tree "$GITHUB_WORKSPACE/tree" --version "${{ steps.version.outputs.version }}"
+        run: python ../ci/run.py setup front-end -- python installer/build_bundle.py light --tree "$GITHUB_WORKSPACE/tree" --version "${{ steps.version.outputs.version }}"
 
       - name: Portable zip
         shell: pwsh
@@ -113,7 +160,7 @@ jobs:
         continue-on-error: true
         working-directory: launcher
         shell: bash
-        run: python installer/build_bundle.py full --tree "$GITHUB_WORKSPACE/tree" --version "${{ steps.version.outputs.version }}" --out "$GITHUB_WORKSPACE/dist"
+        run: python ../ci/run.py installer -- python installer/build_bundle.py full --tree "$GITHUB_WORKSPACE/tree" --version "${{ steps.version.outputs.version }}" --out "$GITHUB_WORKSPACE/dist"
 
       - name: Checksums
         shell: bash
