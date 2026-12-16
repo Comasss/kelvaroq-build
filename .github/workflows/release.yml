@@ -39,7 +39,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: engine-dir
-          key: engine-dir-${{ hashFiles('engine/**', 'vendor/**', 'ci/assemble_engine.py') }}
+          key: engine-dir-pgo-${{ hashFiles('engine/**', 'vendor/**', 'ci/assemble_engine.py') }}
 
       - name: Install Rust 1.98.1
         if: steps.built.outputs.cache-hit != 'true'
@@ -61,7 +61,7 @@ jobs:
         working-directory: engine
         env:
           KELVAROQ_COMMIT: ${{ github.sha }}
-        run: python ../ci/run.py engine PGO build -- bash pgo/build.sh
+        run: bash pgo/build.sh
 
       - name: Build engine (without PGO, fallback)
         if: steps.built.outputs.cache-hit != 'true' && steps.pgo.outcome != 'success'

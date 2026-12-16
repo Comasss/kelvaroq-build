@@ -609,7 +609,23 @@ def release_build():
         cwd=ROOT,
         env=env,
     )
-    return build / PLATFORM / "release"
+    release = build / PLATFORM / "release"
+    if not all((release / name).is_file() for name in ("kelvaroq-desktop.exe", "kelvaroq-nvprofile.exe")):
+        # The launcher's build script normally drops the desktop programs here; build them
+        # directly when it did not (build_desktop.py writes to out.parents[2]).
+        out = release / "build" / "desktop" / "out"
+        out.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            [sys.executable, "-I", "-B", ROOT / "scripts/build_desktop.py", out, cargo_version()],
+            check=True,
+            cwd=ROOT,
+        )
+    return release
+
+
+def cargo_version():
+    with (ROOT / "Cargo.toml").open("rb") as manifest:
+        return tomllib.load(manifest)["package"]["version"]
 
 
 def put(archive, name, content):
